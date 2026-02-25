@@ -6,14 +6,17 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from e2b_code_interpreter import Sandbox
 
+from json_output import generate_plan  # your planner file
+
 load_dotenv()
 
 # -------------------------
 # CONFIG
 # -------------------------
 MODEL = "gpt-4o-mini"
-MAX_ITERATIONS = 5
 STATE_FILE = "agent_state.json"
+MAX_STEPS = 20
+
 
 # -------------------------
 # STATE
@@ -21,14 +24,14 @@ STATE_FILE = "agent_state.json"
 @dataclass
 class AgentState:
     goal: str
-    history: List[Dict] = field(default_factory=list)
-    iterations: int = 0
-    last_stdout: str = ""
-    last_stderr: str = ""
+    plan: List[str] = field(default_factory=list)
+    current_step: int = 0
+
 
 def save_state(state: AgentState):
     with open(STATE_FILE, "w") as f:
         json.dump(asdict(state), f, indent=2)
+
 
 def load_state() -> AgentState | None:
     if not os.path.exists(STATE_FILE):
@@ -37,6 +40,7 @@ def load_state() -> AgentState | None:
         data = json.load(f)
     return AgentState(**data)
 
+
 # -------------------------
 # AGENT
 # -------------------------
@@ -44,7 +48,7 @@ def main():
     client = OpenAI(
         api_key=os.getenv("OPENAI_API_KEY"),
         timeout=20.0,
-        max_retries=2
+        max_retries=2,
     )
 
     state = load_state()
@@ -52,48 +56,78 @@ def main():
     if not state:
         goal = input("Enter agent goal: ")
         state = AgentState(goal=goal)
-        state.history.append({
-            "role": "system",
-            "content": (
-                "You are an autonomous coding agent. "
-                "Respond ONLY with raw Python code. "
-                "No markdown. No explanations."
+
+        print("\nGenerating execution plan...")
+        state.plan = generate_plan(client, state.goal)
+        state.current_step = 0
+        save_state(state)
+        print(state)
+
+        print("\nExecution Plan:")
+        for i, step in enumerate(state.plan):
+            print(f"{i+1}. {step}")
+
+    if not state.plan:
+        print("No execution plan found.")
+        return
+
+    # -------------------------
+    # PERSISTENT SANDBOX
+    # -------------------------
+    with Sandbox.create() as sandbox:
+
+        while state.current_step < len(state.plan):
+
+            if state.current_step >= MAX_STEPS:
+                print("Max step limit reached.")
+                break
+
+            current_instruction = state.plan[state.current_step]
+
+            print(f"\n--- Executing Step {state.current_step + 1} ---")
+            print(current_instruction)
+
+            # -------------------------
+            # LLM CODE GENERATION
+            # -------------------------
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are an autonomous coding agent.\n"
+                            "Rules:\n"
+                            "- Do NOT use input() or raw_input().\n"
+                            "- Do NOT request interactive input.\n"
+                            "- If user input is required, hardcode example values.\n"
+                            "- Respond ONLY with raw Python code.\n"
+                            "- No markdown. No explanations."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Write Python code to perform ONLY this step:\n"
+                            f"{current_instruction}"
+                        ),
+                    },
+                ],
+                temperature=0,
             )
-        })
-        state.history.append({
-            "role": "user",
-            "content": goal
-        })
 
-    while state.iterations < MAX_ITERATIONS:
-        print(f"\n--- Iteration {state.iterations + 1} ---")
+            if not response.choices:
+                print("Model returned no output.")
+                break
 
-        # -------------------------
-        # LLM GENERATION
-        # -------------------------
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=state.history
-        )
+            generated_code = response.choices[0].message.content.strip()
 
-        if not response.choices:
-            print("No response from model.")
-            break
+            print("\nGenerated Code:\n")
+            print(generated_code)
 
-        generated_code = response.choices[0].message.content.strip()
-
-        print("\nGenerated Code:\n")
-        print(generated_code)
-
-        state.history.append({
-            "role": "assistant",
-            "content": generated_code
-        })
-
-        # -------------------------
-        # SANDBOX EXECUTION
-        # -------------------------
-        with Sandbox.create() as sandbox:
+            # -------------------------
+            # EXECUTE IN SANDBOX
+            # -------------------------
             execution = sandbox.run_code(generated_code)
 
             stdout = ""
@@ -103,48 +137,38 @@ def main():
                 stdout = "".join(execution.logs.stdout or [])
                 stderr = "".join(execution.logs.stderr or [])
 
-            state.last_stdout = stdout
-            state.last_stderr = stderr
-
             print("\n--- STDOUT ---")
             print(stdout if stdout else "None")
 
             print("\n--- STDERR ---")
             print(stderr if stderr else "None")
 
-            # Pull all files created in sandbox
+            if execution.error:
+                print("Execution error detected. Stopping.")
+                break
+
+            # -------------------------
+            # EXTRACT FILES
+            # -------------------------
             try:
-                files = sandbox.files.list()
+                files = sandbox.files.list("/")
                 for f in files:
                     content = sandbox.files.read(f.path)
                     os.makedirs(os.path.dirname(f.path), exist_ok=True)
                     with open(f.path, "w") as local_file:
                         local_file.write(content)
-                print("\nFiles pulled from sandbox.")
+                print("Files synchronized from sandbox.")
             except Exception as e:
                 print("File extraction failed:", e)
 
-        # -------------------------
-        # FEEDBACK LOOP
-        # -------------------------
-        state.history.append({
-            "role": "user",
-            "content": (
-                f"Execution result:\n"
-                f"STDOUT:\n{stdout}\n"
-                f"STDERR:\n{stderr}\n"
-                f"If task is complete, say TASK COMPLETE."
-            )
-        })
+            # Advance step
+            state.current_step += 1
+            save_state(state)
 
-        state.iterations += 1
-        save_state(state)
+        print("\nAgent execution complete.")
 
-        if "TASK COMPLETE" in generated_code:
-            print("\nAgent finished task.")
-            break
+    print("Sandbox closed.")
 
-    print("\nAgent stopped.")
 
 if __name__ == "__main__":
     main()
